@@ -8,6 +8,9 @@
 // Si un municipio falla, se reutiliza su previsión anterior (si tiene menos de 12 horas).
 // Además descarga los AVISOS de AEMET (Meteoalerta, públicos y sin clave) y guarda los que
 // afectan a algún punto del Camino (puntos.json), con su nivel, fenómeno, horario y zona.
+// HORAS PASADAS (27 nov 2026, petición de Miguel): AEMET solo da la previsión desde la hora actual,
+// así que cada vez se conservan del archivo anterior las horas de HOY que ya han pasado. Así, a las
+// 23:00 se puede seguir viendo lo que se preveía para las 9:00 (la última previsión hecha antes de esa hora).
 
 const fs = require('fs');
 const path = require('path');
@@ -78,6 +81,34 @@ function resumir(prev) {
       })),
     },
   };
+}
+
+// Añade a la previsión nueva de un municipio las horas que ya no trae AEMET pero sí tenía el archivo anterior,
+// solo para los días que siguen en la previsión nueva (al cambiar de día, lo de ayer se descarta).
+const LISTAS_HORARIAS = ['estadoCielo', 'temperatura', 'sensTermica', 'precipitacion', 'nieve'];
+const LISTAS_TRAMOS = ['probPrecipitacion', 'probNieve', 'probTormenta']; // tramos de 6 h: "0107", "0713"...
+function conservarHorasPasadas(nuevo, viejo) {
+  const diasViejos = viejo?.prediccion?.dia || [];
+  if (!nuevo?.prediccion?.dia || diasViejos.length === 0) return nuevo;
+  for (const dia of nuevo.prediccion.dia) {
+    const anterior = diasViejos.find((d) => String(d.fecha).slice(0, 10) === String(dia.fecha).slice(0, 10));
+    if (!anterior) continue;
+    for (const nombre of LISTAS_HORARIAS) {
+      const lista = dia[nombre] || [];
+      const horas = lista.map((x) => x.periodo);
+      const primera = horas.length ? horas.reduce((a, b) => (a < b ? a : b)) : '99';
+      // Solo horas ANTERIORES a la primera que trae AEMET (las que ya han pasado).
+      const pasadas = (anterior[nombre] || []).filter((x) => x.periodo < primera && !horas.includes(x.periodo));
+      dia[nombre] = [...pasadas, ...lista].sort((a, b) => (a.periodo < b.periodo ? -1 : 1));
+    }
+    for (const nombre of LISTAS_TRAMOS) {
+      const lista = dia[nombre] || [];
+      const tramos = lista.map((x) => x.periodo);
+      const faltan = (anterior[nombre] || []).filter((x) => !tramos.includes(x.periodo));
+      dia[nombre] = [...faltan, ...lista].sort((a, b) => (a.periodo < b.periodo ? -1 : 1));
+    }
+  }
+  return nuevo;
 }
 
 // ---- Avisos de AEMET (amarillo / naranja / rojo) ----
@@ -170,7 +201,9 @@ async function main() {
   const fallos = [];
   for (const [n, m] of municipios.entries()) {
     try {
-      resultado[m.codigo] = { ...resumir(await descargar(m.codigo)), descargado: new Date().toISOString() };
+      const nuevo = resumir(await descargar(m.codigo));
+      conservarHorasPasadas(nuevo, anterior?.municipios?.[m.codigo]);
+      resultado[m.codigo] = { ...nuevo, descargado: new Date().toISOString() };
     } catch (e) {
       const viejo = anterior?.municipios?.[m.codigo];
       const edadHoras = viejo ? (ahora - Date.parse(viejo.descargado)) / 3600000 : Infinity;
